@@ -3,7 +3,7 @@ Contributors: paramedic192
 Tags: media library, folders, media organization, attachments, taxonomy
 Requires at least: 5.8
 Tested up to: 7.1
-Stable tag: 1.1.4
+Stable tag: 1.2.0
 Requires PHP: 7.4
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -58,6 +58,11 @@ This plugin does not connect to, or send any data to, external services. It make
 
 == Changelog ==
 
+= 1.2.0 =
+* Performance (admin): the Media Library folder sidebar no longer recalculates counts on every open. Folder counts are maintained as media changes and the tree is cached, so opening the library is much lighter on large sites.
+* Performance (admin): replaced the unbounded "uncategorized" lookup with a bounded count query so it no longer loads every attachment ID into memory.
+* Counts stay accurate after uploads, folder assignments, moves, deletions, and folder create/rename/delete. No change to features or permissions; no front-end impact.
+
 = 1.1.4 =
 * Fixed: the folder row buttons (add subfolder, rename, delete) rendered on top of the folder icon and could overlap each other. They now sit on the right of each folder row, are always visible (and work on touch screens), and are evenly spaced.
 
@@ -92,6 +97,9 @@ This plugin does not connect to, or send any data to, external services. It make
 * Initial release.
 
 == Upgrade Notice ==
+
+= 1.2.0 =
+Admin-only performance improvements for the Media Library folder sidebar on large sites. No feature or permission changes.
 
 = 1.1.4 =
 Fixes the folder action buttons (add/rename/delete) that were misplaced and overlapping.

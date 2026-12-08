@@ -23,6 +23,17 @@ class UMFD_Ajax {
 	const NONCE_ACTION = 'umfd_ajax_nonce';
 
 	/**
+	 * Transient key for the cached folder-tree payload (folders + counts).
+	 */
+	const TREE_CACHE_KEY = 'umfd_tree_cache';
+
+	/**
+	 * Option key recording the plugin version whose folder counts have been
+	 * backfilled, so the one-time recount runs at most once per version.
+	 */
+	const COUNTS_SYNC_OPTION = 'umfd_counts_synced';
+
+	/**
 	 * Register AJAX endpoints.
 	 */
 	public function init() {
@@ -34,6 +45,71 @@ class UMFD_Ajax {
 
 		// Native grid / modal filtering (block editor compatible).
 		add_filter( 'ajax_query_attachments_args', array( $this, 'filter_grid_query' ) );
+
+		// Keep the cached folder tree accurate. These fire ONLY when media or
+		// folders actually change — never on front-end page views — and each
+		// one only deletes a transient (no queries, no DB connections).
+		$this->register_cache_invalidation();
+	}
+
+	/**
+	 * Hook the cache busters that keep folder counts accurate.
+	 *
+	 * Registered on every request so a change made anywhere (admin, REST,
+	 * WP-CLI, a front-end upload) still refreshes the counts, but the callbacks
+	 * do nothing unless their mutation event actually fires.
+	 */
+	private function register_cache_invalidation() {
+		$taxonomy = UMFD_TAXONOMY;
+
+		// Folder create / rename / delete.
+		add_action( "created_{$taxonomy}", array( $this, 'flush_tree_cache' ) );
+		add_action( "edited_{$taxonomy}", array( $this, 'flush_tree_cache' ) );
+		add_action( "delete_{$taxonomy}", array( $this, 'flush_tree_cache' ) );
+
+		// Media added to / removed from folders (scoped to our taxonomy).
+		add_action( 'set_object_terms', array( $this, 'flush_on_set_object_terms' ), 10, 4 );
+		add_action( 'deleted_term_relationships', array( $this, 'flush_on_deleted_term_relationships' ), 10, 3 );
+
+		// Attachment added / deleted changes the All Media and Uncategorized totals.
+		add_action( 'add_attachment', array( $this, 'flush_tree_cache' ) );
+		add_action( 'delete_attachment', array( $this, 'flush_tree_cache' ) );
+	}
+
+	/**
+	 * Delete the cached folder-tree payload.
+	 */
+	public function flush_tree_cache() {
+		delete_transient( self::TREE_CACHE_KEY );
+	}
+
+	/**
+	 * Bust the cache when an object's folder terms are set, but only for our
+	 * taxonomy (ignore categories, tags, LearnDash taxonomies, etc.).
+	 *
+	 * @param int    $object_id Object ID (unused).
+	 * @param array  $terms     Terms (unused).
+	 * @param array  $tt_ids    Term taxonomy IDs (unused).
+	 * @param string $taxonomy  Taxonomy of the relationship.
+	 */
+	public function flush_on_set_object_terms( $object_id, $terms, $tt_ids, $taxonomy ) {
+		if ( UMFD_TAXONOMY === $taxonomy ) {
+			$this->flush_tree_cache();
+		}
+	}
+
+	/**
+	 * Bust the cache when folder relationships are removed, scoped to our
+	 * taxonomy.
+	 *
+	 * @param int    $object_id Object ID (unused).
+	 * @param array  $tt_ids    Term taxonomy IDs (unused).
+	 * @param string $taxonomy  Taxonomy of the relationship.
+	 */
+	public function flush_on_deleted_term_relationships( $object_id, $tt_ids, $taxonomy ) {
+		if ( UMFD_TAXONOMY === $taxonomy ) {
+			$this->flush_tree_cache();
+		}
 	}
 
 	/**
@@ -63,23 +139,44 @@ class UMFD_Ajax {
 	public function get_tree() {
 		$this->verify_request();
 
-		// Recount terms so folder counts are accurate for attachments.
-		$this->refresh_counts();
+		// One-time, per-version backfill so counts are correct on existing
+		// installs. Ongoing accuracy is maintained by the taxonomy's
+		// update_count_callback, so we no longer recount on every load.
+		$this->maybe_backfill_counts();
 
-		wp_send_json_success(
-			array(
-				'folders'           => $this->get_folder_list(),
-				'all_count'         => $this->count_all_media(),
-				'uncategorized'     => $this->count_uncategorized_media(),
-			)
-		);
+		// Serve the cached payload when available; it is invalidated whenever
+		// media or folders change, so repeated Media Library opens recompute
+		// nothing.
+		$payload = get_transient( self::TREE_CACHE_KEY );
+
+		if ( false === $payload || ! is_array( $payload ) ) {
+			$payload = array(
+				'folders'       => $this->get_folder_list(),
+				'all_count'     => $this->count_all_media(),
+				'uncategorized' => $this->count_uncategorized_media(),
+			);
+
+			set_transient( self::TREE_CACHE_KEY, $payload, HOUR_IN_SECONDS );
+		}
+
+		wp_send_json_success( $payload );
 	}
 
 	/**
-	 * Recalculate folder term counts (attachments use the 'inherit' status,
-	 * which the default counter ignores).
+	 * Recalculate folder term counts exactly once per plugin version.
+	 *
+	 * Attachments use the 'inherit' status, so WordPress's default post term
+	 * counter reports 0; the taxonomy registers `_update_generic_term_count`
+	 * (see UMFD_Taxonomy) which keeps counts correct whenever folder
+	 * relationships change. This one-time backfill repairs any counts that
+	 * drifted on an existing install, then records the version so it never runs
+	 * again until the next upgrade — replacing the old per-load full recount.
 	 */
-	private function refresh_counts() {
+	private function maybe_backfill_counts() {
+		if ( UMFD_VERSION === get_option( self::COUNTS_SYNC_OPTION ) ) {
+			return;
+		}
+
 		$ids = get_terms(
 			array(
 				'taxonomy'   => UMFD_TAXONOMY,
@@ -91,6 +188,8 @@ class UMFD_Ajax {
 		if ( ! is_wp_error( $ids ) && ! empty( $ids ) ) {
 			wp_update_term_count_now( $ids, UMFD_TAXONOMY );
 		}
+
+		update_option( self::COUNTS_SYNC_OPTION, UMFD_VERSION, false );
 	}
 
 	/**
@@ -380,12 +479,18 @@ class UMFD_Ajax {
 	private function count_uncategorized_media() {
 		$query = new WP_Query(
 			array(
-				'post_type'      => 'attachment',
-				'post_status'    => 'inherit',
-				'fields'         => 'ids',
-				'posts_per_page' => -1,
-				'no_found_rows'  => false,
-				'tax_query'      => array(
+				'post_type'              => 'attachment',
+				'post_status'            => 'inherit',
+				'fields'                 => 'ids',
+				// Bounded: we only need the total, not the rows. Fetch at most
+				// one ID while still asking for found_posts, so the database
+				// counts the matches without loading every attachment ID into
+				// PHP (the previous -1 was unbounded on large libraries).
+				'posts_per_page'         => 1,
+				'no_found_rows'          => false,
+				'update_post_meta_cache' => false,
+				'update_post_term_cache' => false,
+				'tax_query'              => array(
 					array(
 						'taxonomy' => UMFD_TAXONOMY,
 						'operator' => 'NOT EXISTS',
