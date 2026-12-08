@@ -34,6 +34,10 @@ function umfd_uninstall_site() {
 			wp_delete_term( (int) $term_id, $taxonomy );
 		}
 	}
+
+	// Remove the cached folder tree and the counts-sync marker.
+	delete_transient( 'umfd_tree_cache' );
+	delete_option( 'umfd_counts_synced' );
 }
 
 if ( is_multisite() ) {
